@@ -9,11 +9,13 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.Gravity
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -30,24 +32,25 @@ import java.util.Locale
 class PhotoEditorActivity : AppCompatActivity() {
 
     private lateinit var imagePreview: ImageView
-    private lateinit var seekBrightness: SeekBar
-    private var baseBitmap: Bitmap? = null
-    private var currentFilterIndex = 0
-    private var brightnessOffset = 0f // -80 to +80
+    private lateinit var toolControlsContainer: LinearLayout
+    private lateinit var btnModeCrop: Button
+    private lateinit var btnModeAdjust: Button
+    private lateinit var btnModeFilter: Button
 
-    private val filters = listOf(
+    private var sourceBitmap: Bitmap? = null
+    private var workingBitmap: Bitmap? = null
+
+    private var selectedFilter = "Original"
+    private var brightnessVal = 0f   // -70 to +70
+    private var contrastVal = 1f     // 0.7 to 1.4
+
+    private val filterNames = listOf(
         "Original",
         "Light Brown",
-        "Warm Sepia",
-        "Golden Sun",
-        "Vintage Film",
-        "Soft Peach",
-        "Cool Sky",
-        "Rose Pink",
-        "Mint Fresh",
-        "High Contrast",
-        "B&W Classic",
-        "Noir Dark"
+        "Warm",
+        "Cool",
+        "Vintage",
+        "Mono"
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,272 +62,373 @@ class PhotoEditorActivity : AppCompatActivity() {
             return
         }
 
-        baseBitmap = contentResolver.openInputStream(Uri.parse(uriStr))?.use {
+        sourceBitmap = contentResolver.openInputStream(Uri.parse(uriStr))?.use {
             BitmapFactory.decodeStream(it)
         }
-        if (baseBitmap == null) {
-            Toast.makeText(this, "Could not open photo", Toast.LENGTH_SHORT).show()
+        if (sourceBitmap == null) {
+            Toast.makeText(this, "Could not load photo", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
+        workingBitmap = sourceBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+
+        val blue = ContextCompat.getColor(this, R.color.rec_blue)
+        val pink = ContextCompat.getColor(this, R.color.rec_pink)
+        val softBlue = ContextCompat.getColor(this, R.color.rec_blue_soft)
+        val ashWhite = ContextCompat.getColor(this, R.color.ash_white)
+        val cardWhite = ContextCompat.getColor(this, R.color.card_white)
+        val textDark = ContextCompat.getColor(this, R.color.text_dark)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ContextCompat.getColor(this@PhotoEditorActivity, R.color.ash_white))
-            setPadding(28, 28, 28, 28)
+            setBackgroundColor(ashWhite)
         }
 
-        val title = TextView(this).apply {
-            text = "Touch Photo Studio"
-            textSize = 20f
-            setTextColor(ContextCompat.getColor(this@PhotoEditorActivity, R.color.rec_pink))
+        // Top Header (Clean Samsung Gallery style)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cardWhite)
+            setPadding(24, 24, 24, 24)
+        }
+
+        val btnCancel = Button(this).apply {
+            text = "Cancel"
+            isAllCaps = false
+            textSize = 13f
+            setBackgroundColor(Color.TRANSPARENT)
+            setTextColor(textDark)
+            setOnClickListener { finish() }
+        }
+
+        val tvTitle = TextView(this).apply {
+            text = "Photo Editor"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(textDark)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        root.addView(title)
 
-        imagePreview = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
+        val btnSave = Button(this).apply {
+            text = "Save"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(pink)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { savePhoto() }
+        }
+
+        topBar.addView(btnCancel)
+        topBar.addView(tvTitle)
+        topBar.addView(btnSave)
+        root.addView(topBar)
+
+        // Photo Canvas Area
+        val canvasArea = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#E2E8F0"))
+            setPadding(24, 24, 24, 24)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply {
-                topMargin = 16
-                bottomMargin = 16
-            }
+            )
         }
-        root.addView(imagePreview)
 
-        // Crop & Rotate Touch Row
-        val cropRow = LinearLayout(this).apply {
+        imagePreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        canvasArea.addView(imagePreview)
+        root.addView(canvasArea)
+
+        // Bottom Controls Dock
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cardWhite)
+            setPadding(24, 18, 24, 24)
+        }
+
+        toolControlsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 14, 16, 14)
+            background = GradientDrawable().apply {
+                setColor(ashWhite)
+                cornerRadius = 20f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 14 }
+        }
+        dock.addView(toolControlsContainer)
+
+        // Mode Tabs: Crop | Adjust | Filters
+        val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        val btnRotate = makeSmallBtn("Rotate 90°", R.color.rec_blue_soft, R.color.rec_blue) {
-            baseBitmap = baseBitmap?.let { bmp ->
-                val m = Matrix().apply { postRotate(90f) }
-                Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        btnModeCrop = Button(this).apply {
+            text = "Crop"
+            isAllCaps = false
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, 108, 1f).apply { rightMargin = 8 }
+            setOnClickListener {
+                selectModeTab(0, blue, softBlue, cardWhite)
+                showCropControls(blue, textDark, cardWhite)
             }
-            renderPreview()
         }
 
-        val btnCropSquare = makeSmallBtn("Crop 1:1", R.color.rec_blue_soft, R.color.rec_blue) {
-            baseBitmap = baseBitmap?.let { bmp ->
-                val side = minOf(bmp.width, bmp.height)
-                val x = (bmp.width - side) / 2
-                val y = (bmp.height - side) / 2
-                Bitmap.createBitmap(bmp, x, y, side, side)
+        btnModeAdjust = Button(this).apply {
+            text = "Adjust"
+            isAllCaps = false
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, 108, 1f).apply { leftMargin = 4; rightMargin = 4 }
+            setOnClickListener {
+                selectModeTab(1, blue, softBlue, cardWhite)
+                showAdjustControls(blue, textDark)
             }
-            renderPreview()
         }
 
-        val btnCropWide = makeSmallBtn("Crop 16:9", R.color.rec_blue_soft, R.color.rec_blue) {
-            baseBitmap = baseBitmap?.let { bmp ->
-                val targetH = (bmp.width * 9 / 16).coerceAtMost(bmp.height)
-                val y = (bmp.height - targetH) / 2
-                Bitmap.createBitmap(bmp, 0, y, bmp.width, targetH)
+        btnModeFilter = Button(this).apply {
+            text = "Filters"
+            isAllCaps = false
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, 108, 1f).apply { leftMargin = 8 }
+            setOnClickListener {
+                selectModeTab(2, blue, softBlue, cardWhite)
+                showFilterControls(blue, textDark, cardWhite)
             }
-            renderPreview()
         }
 
-        cropRow.addView(btnRotate)
-        cropRow.addView(btnCropSquare)
-        cropRow.addView(btnCropWide)
-        root.addView(cropRow)
+        modeRow.addView(btnModeCrop)
+        modeRow.addView(btnModeAdjust)
+        modeRow.addView(btnModeFilter)
+        dock.addView(modeRow)
 
-        // Brightness Slider
-        val lblBright = TextView(this).apply {
-            text = "Slide Brightness"
+        root.addView(dock)
+        setContentView(root)
+
+        selectModeTab(0, blue, softBlue, cardWhite)
+        showCropControls(blue, textDark, cardWhite)
+        updatePreview()
+    }
+
+    private fun selectModeTab(index: Int, activeBg: Int, inactiveBg: Int, activeText: Int) {
+        val tabs = listOf(btnModeCrop, btnModeAdjust, btnModeFilter)
+        tabs.forEachIndexed { idx, b ->
+            if (idx == index) {
+                b.backgroundTintList = android.content.res.ColorStateList.valueOf(activeBg)
+                b.setTextColor(activeText)
+            } else {
+                b.backgroundTintList = android.content.res.ColorStateList.valueOf(inactiveBg)
+                b.setTextColor(activeBg)
+            }
+        }
+    }
+
+    private fun showCropControls(accent: Int, textDark: Int, cardWhite: Int) {
+        toolControlsContainer.removeAllViews()
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val presets = listOf(
+            "Rotate" to { rotate90() },
+            "1:1" to { cropRatio(1f, 1f) },
+            "4:3" to { cropRatio(4f, 3f) },
+            "16:9" to { cropRatio(16f, 9f) },
+            "Reset" to { resetAll() }
+        )
+
+        presets.forEach { (label, action) ->
+            val btn = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12f
+                backgroundTintList = android.content.res.ColorStateList.valueOf(cardWhite)
+                setTextColor(if (label == "Rotate") accent else textDark)
+                layoutParams = LinearLayout.LayoutParams(0, 96, 1f).apply {
+                    leftMargin = 3
+                    rightMargin = 3
+                }
+                setOnClickListener { action() }
+            }
+            row.addView(btn)
+        }
+        toolControlsContainer.addView(row)
+    }
+
+    private fun showAdjustControls(accent: Int, textDark: Int) {
+        toolControlsContainer.removeAllViews()
+
+        val tvBright = TextView(this).apply {
+            text = "Brightness"
             textSize = 12f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(0, 14, 0, 4)
+            setTextColor(textDark)
         }
-        root.addView(lblBright)
-
-        seekBrightness = SeekBar(this).apply {
-            max = 160
-            progress = 80
+        val seekBright = SeekBar(this).apply {
+            max = 140
+            progress = (brightnessVal + 70f).toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    brightnessOffset = (progress - 80).toFloat()
-                    renderPreview()
+                    brightnessVal = (progress - 70).toFloat()
+                    updatePreview()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        root.addView(seekBrightness)
 
-        // 12 Effects Horizontal Touch Strip
-        val lblEffects = TextView(this).apply {
-            text = "Effects & Color Filters (12 Presets)"
+        val tvContrast = TextView(this).apply {
+            text = "Contrast"
             textSize = 12f
-            setTextColor(ContextCompat.getColor(this@PhotoEditorActivity, R.color.rec_blue))
-            setPadding(0, 12, 0, 6)
+            setTextColor(accent)
+            setPadding(0, 8, 0, 0)
         }
-        root.addView(lblEffects)
-
-        val hScroll = HorizontalScrollView(this)
-        val filterStrip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val seekContrast = SeekBar(this).apply {
+            max = 70
+            progress = ((contrastVal - 0.7f) * 100f).toInt().coerceIn(0, 70)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    contrastVal = 0.7f + (progress / 100f)
+                    updatePreview()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
         }
 
-        filters.forEachIndexed { idx, name ->
-            val chip = Button(this).apply {
+        toolControlsContainer.addView(tvBright)
+        toolControlsContainer.addView(seekBright)
+        toolControlsContainer.addView(tvContrast)
+        toolControlsContainer.addView(seekContrast)
+    }
+
+    private fun showFilterControls(accent: Int, textDark: Int, cardWhite: Int) {
+        toolControlsContainer.removeAllViews()
+        val scroll = HorizontalScrollView(this)
+        val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        filterNames.forEach { name ->
+            val isSel = name == selectedFilter
+            val btn = Button(this).apply {
                 text = name
                 isAllCaps = false
                 textSize = 12f
                 backgroundTintList = android.content.res.ColorStateList.valueOf(
-                    ContextCompat.getColor(this@PhotoEditorActivity, R.color.card_white)
+                    if (isSel) accent else cardWhite
                 )
-                setTextColor(ContextCompat.getColor(this@PhotoEditorActivity, R.color.text_dark))
+                setTextColor(if (isSel) Color.WHITE else textDark)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    100
-                ).apply { rightMargin = 10 }
+                    96
+                ).apply { rightMargin = 8 }
                 setOnClickListener {
-                    currentFilterIndex = idx
-                    renderPreview()
+                    selectedFilter = name
+                    showFilterControls(accent, textDark, cardWhite)
+                    updatePreview()
                 }
             }
-            filterStrip.addView(chip)
+            strip.addView(btn)
         }
-        hScroll.addView(filterStrip)
-        root.addView(hScroll)
-
-        // Save Button
-        val btnSave = Button(this).apply {
-            text = "Save Edited Photo"
-            isAllCaps = false
-            textSize = 15f
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@PhotoEditorActivity, R.color.rec_pink)
-            )
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                130
-            ).apply { topMargin = 18 }
-            setOnClickListener { saveFinalImage() }
-        }
-        root.addView(btnSave)
-
-        setContentView(root)
-        renderPreview()
+        scroll.addView(strip)
+        toolControlsContainer.addView(scroll)
     }
 
-    private fun makeSmallBtn(label: String, bgRes: Int, txtRes: Int, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 12f
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@PhotoEditorActivity, bgRes)
-            )
-            setTextColor(ContextCompat.getColor(this@PhotoEditorActivity, txtRes))
-            layoutParams = LinearLayout.LayoutParams(0, 105, 1f).apply {
-                leftMargin = 6
-                rightMargin = 6
-            }
-            setOnClickListener { onClick() }
+    private fun rotate90() {
+        workingBitmap = workingBitmap?.let { bmp ->
+            val m = Matrix().apply { postRotate(90f) }
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
         }
+        updatePreview()
     }
 
-    private fun buildFilteredBitmap(): Bitmap? {
-        val src = baseBitmap ?: return null
+    private fun cropRatio(ratioW: Float, ratioH: Float) {
+        val bmp = workingBitmap ?: return
+        val targetRatio = ratioW / ratioH
+        val currentRatio = bmp.width.toFloat() / bmp.height.toFloat()
+
+        val (cropW, cropH) = if (currentRatio > targetRatio) {
+            ((bmp.height * targetRatio).toInt().coerceAtLeast(1)) to bmp.height
+        } else {
+            bmp.width to ((bmp.width / targetRatio).toInt().coerceAtLeast(1))
+        }
+        val x = ((bmp.width - cropW) / 2).coerceAtLeast(0)
+        val y = ((bmp.height - cropH) / 2).coerceAtLeast(0)
+        workingBitmap = Bitmap.createBitmap(bmp, x, y, cropW, cropH)
+        updatePreview()
+    }
+
+    private fun resetAll() {
+        workingBitmap = sourceBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+        selectedFilter = "Original"
+        brightnessVal = 0f
+        contrastVal = 1f
+        updatePreview()
+        Toast.makeText(this, "Reset to original", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun renderFinalBitmap(): Bitmap? {
+        val src = workingBitmap ?: return null
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         val cm = ColorMatrix()
-        when (currentFilterIndex) {
-            1 -> cm.set(floatArrayOf( // Light Brown
+        when (selectedFilter) {
+            "Light Brown" -> cm.set(floatArrayOf(
                 1.12f, 0.08f, 0.0f, 0f, 14f,
                 0.04f, 1.02f, 0.0f, 0f, 8f,
                 0.0f, 0.0f, 0.84f, 0f, -6f,
                 0f, 0f, 0f, 1f, 0f
             ))
-            2 -> cm.set(floatArrayOf( // Warm Sepia
-                1.2f, 0.15f, 0.05f, 0f, 10f,
-                0.08f, 1.05f, 0.05f, 0f, 5f,
-                0.02f, 0.05f, 0.78f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            3 -> cm.set(floatArrayOf( // Golden Sun
-                1.18f, 0.05f, 0f, 0f, 16f,
-                0f, 1.10f, 0f, 0f, 10f,
+            "Warm" -> cm.set(floatArrayOf(
+                1.16f, 0.04f, 0f, 0f, 12f,
+                0f, 1.06f, 0f, 0f, 6f,
                 0f, 0f, 0.88f, 0f, 0f,
                 0f, 0f, 0f, 1f, 0f
             ))
-            4 -> cm.set(floatArrayOf( // Vintage Film
-                1.05f, 0.05f, 0.05f, 0f, 12f,
-                0.02f, 1.02f, 0.04f, 0f, 10f,
-                0.05f, 0.08f, 0.92f, 0f, 16f,
+            "Cool" -> cm.set(floatArrayOf(
+                0.92f, 0f, 0.04f, 0f, 0f,
+                0f, 1.02f, 0.05f, 0f, 4f,
+                0.04f, 0.06f, 1.16f, 0f, 12f,
                 0f, 0f, 0f, 1f, 0f
             ))
-            5 -> cm.set(floatArrayOf( // Soft Peach
-                1.14f, 0.06f, 0.02f, 0f, 14f,
-                0.02f, 1.03f, 0.02f, 0f, 6f,
-                0.02f, 0.02f, 0.95f, 0f, 6f,
+            "Vintage" -> cm.set(floatArrayOf(
+                1.06f, 0.06f, 0.04f, 0f, 10f,
+                0.02f, 1.02f, 0.04f, 0f, 8f,
+                0.04f, 0.06f, 0.90f, 0f, 12f,
                 0f, 0f, 0f, 1f, 0f
             ))
-            6 -> cm.set(floatArrayOf( // Cool Sky
-                0.90f, 0f, 0.05f, 0f, 0f,
-                0f, 1.02f, 0.06f, 0f, 4f,
-                0.05f, 0.08f, 1.20f, 0f, 14f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            7 -> cm.set(floatArrayOf( // Rose Pink
-                1.16f, 0.04f, 0.06f, 0f, 12f,
-                0f, 0.96f, 0.04f, 0f, 0f,
-                0.05f, 0.02f, 1.08f, 0f, 8f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            8 -> cm.set(floatArrayOf( // Mint Fresh
-                0.92f, 0.04f, 0f, 0f, 0f,
-                0.04f, 1.14f, 0.04f, 0f, 8f,
-                0.02f, 0.06f, 1.04f, 0f, 6f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            9 -> cm.set(floatArrayOf( // High Contrast
-                1.28f, 0f, 0f, 0f, -24f,
-                0f, 1.28f, 0f, 0f, -24f,
-                0f, 0f, 1.28f, 0f, -24f,
-                0f, 0f, 0f, 1f, 0f
-            ))
-            10 -> cm.setSaturation(0f) // B&W Classic
-            11 -> { // Noir Dark
-                cm.setSaturation(0f)
-                val contrast = ColorMatrix(floatArrayOf(
-                    1.35f, 0f, 0f, 0f, -35f,
-                    0f, 1.35f, 0f, 0f, -35f,
-                    0f, 0f, 1.35f, 0f, -35f,
-                    0f, 0f, 0f, 1f, 0f
-                ))
-                cm.postConcat(contrast)
-            }
+            "Mono" -> cm.setSaturation(0f)
         }
 
-        val brightMatrix = ColorMatrix(floatArrayOf(
-            1f, 0f, 0f, 0f, brightnessOffset,
-            0f, 1f, 0f, 0f, brightnessOffset,
-            0f, 0f, 1f, 0f, brightnessOffset,
+        val scale = contrastVal
+        val translate = brightnessVal + (1f - scale) * 128f
+        val adj = ColorMatrix(floatArrayOf(
+            scale, 0f, 0f, 0f, translate,
+            0f, scale, 0f, 0f, translate,
+            0f, 0f, scale, 0f, translate,
             0f, 0f, 0f, 1f, 0f
         ))
-        cm.postConcat(brightMatrix)
+        cm.postConcat(adj)
 
         paint.colorFilter = ColorMatrixColorFilter(cm)
         canvas.drawBitmap(src, 0f, 0f, paint)
         return out
     }
 
-    private fun renderPreview() {
-        imagePreview.setImageBitmap(buildFilteredBitmap())
+    private fun updatePreview() {
+        imagePreview.setImageBitmap(renderFinalBitmap())
     }
 
-    private fun saveFinalImage() {
-        val result = buildFilteredBitmap() ?: return
+    private fun savePhoto() {
+        val result = renderFinalBitmap() ?: return
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "SHOT_EDIT_$stamp.png"
 
@@ -335,12 +439,13 @@ class PhotoEditorActivity : AppCompatActivity() {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Rec")
             }
         }
+
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         if (uri != null) {
             contentResolver.openOutputStream(uri)?.use { out ->
                 result.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
-            Toast.makeText(this, "Saved $fileName to Pictures/Rec!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Saved $fileName to Pictures/Rec", Toast.LENGTH_SHORT).show()
             finish()
         }
     }
