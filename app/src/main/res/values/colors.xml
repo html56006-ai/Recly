@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ash_white">#F5F6F8</color>
+    <color name="card_white">#FFFFFF</color>
+    <color name="rec_pink">#FF4D8D</color>
+    <color name="rec_blue">#3B82F6</color>
+    <color name="rec_blue_soft">#EAF2FF</color>
+    <color name="text_dark">#1E293B</color>
+    <color name="text_muted">#64748B</color>
+    <color name="border_light">#E2E8F0</color>
+</resources>
