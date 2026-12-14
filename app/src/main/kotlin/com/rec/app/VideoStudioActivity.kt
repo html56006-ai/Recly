@@ -1,9 +1,8 @@
 package com.rec.app
 
-import android.app.Activity
 import android.content.ContentValues
-import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -13,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.widget.Button
@@ -21,7 +22,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -34,24 +34,28 @@ import java.util.Locale
 class VideoStudioActivity : AppCompatActivity() {
 
     private lateinit var videoView: VideoView
-    private lateinit var tvRangeInfo: TextView
+    private lateinit var btnPlayPause: Button
+    private lateinit var tvSelectedRange: TextView
+    private lateinit var tvDurationBadge: TextView
     private lateinit var seekStart: SeekBar
     private lateinit var seekEnd: SeekBar
-    private lateinit var tvMusicInfo: TextView
 
     private var videoUri: Uri? = null
-    private var musicUri: Uri? = null
     private var totalDurationMs = 10_000L
     private var startMs = 0L
     private var endMs = 10_000L
-    private var muteOriginal = false
+    private var isSaving = false
 
-    private val musicPicker = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == Activity.RESULT_OK && res.data?.data != null) {
-            musicUri = res.data?.data
-            tvMusicInfo.text = "Background Music: Selected (will replace/mix audio)"
+    private val progressHandler = Handler(Looper.getMainLooper())
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            if (videoView.isPlaying) {
+                val pos = videoView.currentPosition.toLong()
+                if (pos >= endMs) {
+                    videoView.seekTo(startMs.toInt())
+                }
+            }
+            progressHandler.postDelayed(this, 200)
         }
     }
 
@@ -65,349 +69,400 @@ class VideoStudioActivity : AppCompatActivity() {
         }
         videoUri = Uri.parse(uriStr)
 
+        val blue = ContextCompat.getColor(this, R.color.rec_blue)
+        val pink = ContextCompat.getColor(this, R.color.rec_pink)
+        val softBlue = ContextCompat.getColor(this, R.color.rec_blue_soft)
+        val ashWhite = ContextCompat.getColor(this, R.color.ash_white)
+        val cardWhite = ContextCompat.getColor(this, R.color.card_white)
+        val textDark = ContextCompat.getColor(this, R.color.text_dark)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.ash_white))
-            setPadding(32, 32, 32, 32)
+            setBackgroundColor(ashWhite)
         }
 
-        val header = TextView(this).apply {
-            text = "Touch Video Studio"
-            textSize = 20f
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        // Top Bar (Clean Samsung Gallery style)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cardWhite)
+            setPadding(24, 24, 24, 24)
         }
-        root.addView(header)
+
+        val btnBack = Button(this).apply {
+            text = "Cancel"
+            isAllCaps = false
+            textSize = 13f
+            setBackgroundColor(Color.TRANSPARENT)
+            setTextColor(textDark)
+            setOnClickListener { finish() }
+        }
+
+        val tvTitle = TextView(this).apply {
+            text = "Trim Video"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(textDark)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val btnSave = Button(this).apply {
+            text = "Save"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(blue)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { exportTrim(cutMiddle = false) }
+        }
+
+        topBar.addView(btnBack)
+        topBar.addView(tvTitle)
+        topBar.addView(btnSave)
+        root.addView(topBar)
+
+        // Video Preview Area
+        val previewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
 
         videoView = VideoView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                560
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        previewBox.addView(videoView)
+        root.addView(previewBox)
+
+        // Bottom Timeline & Controls Panel
+        val bottomPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cardWhite)
+            setPadding(28, 22, 28, 28)
+        }
+
+        val infoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        btnPlayPause = Button(this).apply {
+            text = "Pause"
+            isAllCaps = false
+            textSize = 12f
+            backgroundTintList = android.content.res.ColorStateList.valueOf(softBlue)
+            setTextColor(blue)
+            setOnClickListener { togglePlayback() }
+        }
+
+        tvSelectedRange = TextView(this).apply {
+            text = "00:00.0  -  00:10.0"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(textDark)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        tvDurationBadge = TextView(this).apply {
+            text = "Clip: 10.0s"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+        }
+
+        infoRow.addView(btnPlayPause)
+        infoRow.addView(tvSelectedRange)
+        infoRow.addView(tvDurationBadge)
+        bottomPanel.addView(infoRow)
+
+        // Timeline Card
+        val timelineCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20, 18, 20, 18)
+            background = GradientDrawable().apply {
+                setColor(ashWhite)
+                cornerRadius = 24f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = 20
+                topMargin = 16
                 bottomMargin = 16
             }
         }
-        root.addView(videoView)
 
-        tvRangeInfo = TextView(this).apply {
-            text = "Start: 0.0s   |   End: 10.0s"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.text_dark))
+        val lblIn = TextView(this).apply {
+            text = "In Point (Drag to trim start)"
+            textSize = 12f
+            setTextColor(blue)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
-        root.addView(tvRangeInfo)
-
-        val lblStart = TextView(this).apply {
-            text = "Slide Start Point (Trim Front)"
-            textSize = 12f
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue))
-            setPadding(0, 16, 0, 4)
+        seekStart = SeekBar(this).apply {
+            max = 1000
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 6; bottomMargin = 14 }
         }
-        root.addView(lblStart)
 
-        seekStart = SeekBar(this).apply { max = 1000 }
-        root.addView(seekStart)
-
-        val lblEnd = TextView(this).apply {
-            text = "Slide End Point (Trim Back)"
+        val lblOut = TextView(this).apply {
+            text = "Out Point (Drag to trim end)"
             textSize = 12f
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_pink))
-            setPadding(0, 16, 0, 4)
+            setTextColor(pink)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
-        root.addView(lblEnd)
-
         seekEnd = SeekBar(this).apply {
             max = 1000
             progress = 1000
-        }
-        root.addView(seekEnd)
-
-        // Music & Audio row
-        tvMusicInfo = TextView(this).apply {
-            text = "Audio: Original Video Sound"
-            textSize = 12f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(0, 20, 0, 8)
-        }
-        root.addView(tvMusicInfo)
-
-        val audioBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 6 }
         }
 
-        val btnAddMusic = Button(this).apply {
-            text = "Add Music"
-            isAllCaps = false
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue_soft)
-            )
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue))
-            layoutParams = LinearLayout.LayoutParams(0, 110, 1f).apply { rightMargin = 10 }
-            setOnClickListener {
-                val i = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    type = "audio/*"
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                }
-                musicPicker.launch(Intent.createChooser(i, "Pick Background Music"))
-            }
-        }
+        timelineCard.addView(lblIn)
+        timelineCard.addView(seekStart)
+        timelineCard.addView(lblOut)
+        timelineCard.addView(seekEnd)
+        bottomPanel.addView(timelineCard)
 
-        val btnMuteToggle = Button(this).apply {
-            text = "Mute Original: OFF"
-            isAllCaps = false
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue_soft)
-            )
-            setTextColor(ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue))
-            layoutParams = LinearLayout.LayoutParams(0, 110, 1f).apply { leftMargin = 10 }
-            setOnClickListener {
-                muteOriginal = !muteOriginal
-                text = if (muteOriginal) "Mute Original: ON" else "Mute Original: OFF"
-                tvMusicInfo.text = if (muteOriginal) "Audio: Muted" else "Audio: Original Video Sound"
-            }
-        }
-        audioBtnRow.addView(btnAddMusic)
-        audioBtnRow.addView(btnMuteToggle)
-        root.addView(audioBtnRow)
-
-        // Action Buttons: Keep Selected (Front/Back Trim) & Cut Middle Out
+        // Simple Cut Mode Buttons
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 24, 0, 0)
         }
 
-        val btnKeepRange = Button(this).apply {
-            text = "Save Trimmed"
+        val btnKeep = Button(this).apply {
+            text = "Save Trimmed Clip"
             isAllCaps = false
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_blue)
-            )
+            textSize = 13f
+            backgroundTintList = android.content.res.ColorStateList.valueOf(blue)
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, 125, 1f).apply { rightMargin = 10 }
-            setOnClickListener { exportEditedVideo(cutMiddle = false) }
+            layoutParams = LinearLayout.LayoutParams(0, 118, 1f).apply { rightMargin = 10 }
+            setOnClickListener { exportTrim(cutMiddle = false) }
         }
 
-        val btnCutMiddle = Button(this).apply {
-            text = "Cut Center Out"
+        val btnCutOut = Button(this).apply {
+            text = "Cut Out Selection"
             isAllCaps = false
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(this@VideoStudioActivity, R.color.rec_pink)
-            )
+            textSize = 13f
+            backgroundTintList = android.content.res.ColorStateList.valueOf(pink)
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, 125, 1f).apply { leftMargin = 10 }
-            setOnClickListener { exportEditedVideo(cutMiddle = true) }
+            layoutParams = LinearLayout.LayoutParams(0, 118, 1f).apply { leftMargin = 10 }
+            setOnClickListener { exportTrim(cutMiddle = true) }
         }
-        actionRow.addView(btnKeepRange)
-        actionRow.addView(btnCutMiddle)
-        root.addView(actionRow)
 
+        actionRow.addView(btnKeep)
+        actionRow.addView(btnCutOut)
+        bottomPanel.addView(actionRow)
+
+        root.addView(bottomPanel)
         setContentView(root)
-        setupVideoPreview()
+
+        initPlayerAndSliders()
     }
 
-    private fun setupVideoPreview() {
+    override fun onResume() {
+        super.onResume()
+        progressHandler.post(progressRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        progressHandler.removeCallbacks(progressRunnable)
+        if (videoView.isPlaying) {
+            videoView.pause()
+        }
+    }
+
+    private fun togglePlayback() {
+        if (videoView.isPlaying) {
+            videoView.pause()
+            btnPlayPause.text = "Play"
+        } else {
+            if (videoView.currentPosition < startMs.toInt() || videoView.currentPosition >= endMs.toInt()) {
+                videoView.seekTo(startMs.toInt())
+            }
+            videoView.start()
+            btnPlayPause.text = "Pause"
+        }
+    }
+
+    private fun initPlayerAndSliders() {
         val uri = videoUri ?: return
         try {
             val retriever = MediaMetadataRetriever()
             retriever.setDataSource(this, uri)
-            val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            totalDurationMs = (durStr?.toLongOrNull() ?: 10_000L).coerceAtLeast(1000L)
+            val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            totalDurationMs = (dur ?: 10_000L).coerceAtLeast(1000L)
             retriever.release()
         } catch (_: Exception) {
         }
 
         startMs = 0L
         endMs = totalDurationMs
-        updateRangeLabel()
+        refreshLabels()
 
         videoView.setVideoURI(uri)
         videoView.setOnPreparedListener { mp ->
-            mp.isLooping = true
+            mp.isLooping = false
             videoView.start()
+            btnPlayPause.text = "Pause"
         }
 
         seekStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                val candidate = (totalDurationMs * progress) / 1000L
-                startMs = candidate.coerceAtMost((endMs - 500L).coerceAtLeast(0L))
+                val target = (totalDurationMs * progress) / 1000L
+                startMs = target.coerceAtMost((endMs - 400L).coerceAtLeast(0L))
                 videoView.seekTo(startMs.toInt())
-                updateRangeLabel()
+                refreshLabels()
             }
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                videoView.pause()
+                btnPlayPause.text = "Play"
+            }
             override fun onStopTrackingTouch(sb: SeekBar?) {}
         })
 
         seekEnd.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                val candidate = (totalDurationMs * progress) / 1000L
-                endMs = candidate.coerceAtLeast((startMs + 500L).coerceAtMost(totalDurationMs))
+                val target = (totalDurationMs * progress) / 1000L
+                endMs = target.coerceAtLeast((startMs + 400L).coerceAtMost(totalDurationMs))
                 videoView.seekTo(endMs.toInt())
-                updateRangeLabel()
+                refreshLabels()
             }
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                videoView.pause()
+                btnPlayPause.text = "Play"
+            }
             override fun onStopTrackingTouch(sb: SeekBar?) {}
         })
     }
 
-    private fun updateRangeLabel() {
-        val s = String.format(Locale.US, "%.1f", startMs / 1000.0)
-        val e = String.format(Locale.US, "%.1f", endMs / 1000.0)
-        val t = String.format(Locale.US, "%.1f", totalDurationMs / 1000.0)
-        tvRangeInfo.text = "Start: ${s}s   |   End: ${e}s   (Total: ${t}s)"
+    private fun formatTime(ms: Long): String {
+        val totalSec = ms / 1000.0
+        val mins = (totalSec / 60).toInt()
+        val secs = totalSec % 60
+        return String.format(Locale.US, "%02d:%04.1f", mins, secs)
     }
 
-    private fun exportEditedVideo(cutMiddle: Boolean) {
+    private fun refreshLabels() {
+        tvSelectedRange.text = "${formatTime(startMs)}  -  ${formatTime(endMs)}"
+        val activeLenSec = if (endMs > startMs) (endMs - startMs) / 1000.0 else 0.0
+        tvDurationBadge.text = String.format(Locale.US, "Sel: %.1fs", activeLenSec)
+    }
+
+    private fun exportTrim(cutMiddle: Boolean) {
+        if (isSaving) return
         val srcUri = videoUri ?: return
-        Toast.makeText(this, "Processing video...", Toast.LENGTH_SHORT).show()
+        isSaving = true
+        Toast.makeText(this, "Saving video...", Toast.LENGTH_SHORT).show()
 
         Thread {
-            val inVideo = copyUriToCache(srcUri, "studio_in.mp4") ?: return@Thread
-            val inMusic = musicUri?.let { copyUriToCache(it, "studio_music.m4a") }
+            val inFile = copyUriToCache(srcUri, "trim_src.mp4")
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val outName = "REC_EDIT_$stamp.mp4"
+            val outName = if (cutMiddle) "REC_CUT_$stamp.mp4" else "REC_TRIM_$stamp.mp4"
             val outFile = File(cacheDir, outName)
 
-            val ok = processVideo(
-                inVideo = inVideo,
-                inMusic = inMusic,
-                outFile = outFile,
-                startUs = startMs * 1000L,
-                endUs = endMs * 1000L,
-                cutMiddle = cutMiddle,
-                muteOriginal = muteOriginal
-            )
+            val ok = if (inFile != null) {
+                muxTrimmed(inFile, outFile, startMs * 1000L, endMs * 1000L, cutMiddle)
+            } else {
+                false
+            }
 
             if (ok) {
-                saveVideoToGallery(outFile, outName)
-                runOnUiThread {
-                    Toast.makeText(this, "Saved $outName to Movies/Rec!", Toast.LENGTH_SHORT).show()
+                saveToMoviesRec(outFile, outName)
+            }
+
+            inFile?.delete()
+            outFile.delete()
+
+            runOnUiThread {
+                isSaving = false
+                if (ok) {
+                    Toast.makeText(this, "Saved $outName to Movies/Rec", Toast.LENGTH_SHORT).show()
                     finish()
-                }
-            } else {
-                runOnUiThread {
-                    Toast.makeText(this, "Export failed. Try another clip or audio format (m4a/aac).", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "Could not trim this clip", Toast.LENGTH_SHORT).show()
                 }
             }
-            inVideo.delete()
-            inMusic?.delete()
-            outFile.delete()
         }.start()
     }
 
-    private fun processVideo(
-        inVideo: File,
-        inMusic: File?,
+    private fun muxTrimmed(
+        inFile: File,
         outFile: File,
         startUs: Long,
         endUs: Long,
-        cutMiddle: Boolean,
-        muteOriginal: Boolean
+        cutMiddle: Boolean
     ): Boolean {
         return try {
-            val vExtractor = MediaExtractor().apply { setDataSource(inVideo.absolutePath) }
+            val extractor = MediaExtractor().apply { setDataSource(inFile.absolutePath) }
             val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val trackMap = HashMap<Int, Int>()
 
-            var srcVideoTrack = -1
-            var srcAudioTrack = -1
-            var dstVideoTrack = -1
-            var dstAudioTrack = -1
-
-            for (i in 0 until vExtractor.trackCount) {
-                val fmt = vExtractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                if (mime.startsWith("video/") && srcVideoTrack == -1) {
-                    srcVideoTrack = i
-                    dstVideoTrack = muxer.addTrack(fmt)
-                    vExtractor.selectTrack(i)
-                } else if (mime.startsWith("audio/") && srcAudioTrack == -1 && !muteOriginal && inMusic == null) {
-                    srcAudioTrack = i
-                    dstAudioTrack = muxer.addTrack(fmt)
-                    vExtractor.selectTrack(i)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    trackMap[i] = muxer.addTrack(format)
+                    extractor.selectTrack(i)
                 }
             }
-
-            var mExtractor: MediaExtractor? = null
-            var srcMusicTrack = -1
-            if (inMusic != null) {
-                mExtractor = MediaExtractor().apply { setDataSource(inMusic.absolutePath) }
-                for (i in 0 until mExtractor.trackCount) {
-                    val fmt = mExtractor.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("audio/")) {
-                        srcMusicTrack = i
-                        dstAudioTrack = muxer.addTrack(fmt)
-                        mExtractor.selectTrack(i)
-                        break
-                    }
-                }
-            }
-
             muxer.start()
-            val buf = ByteBuffer.allocate(512 * 1024)
-            val info = MediaCodec.BufferInfo()
-            var maxVideoPtsUs = 0L
-            val cutGapUs = (endUs - startUs).coerceAtLeast(0L)
 
             if (!cutMiddle) {
-                vExtractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
+            val buffer = ByteBuffer.allocate(512 * 1024)
+            val info = MediaCodec.BufferInfo()
+            val gapUs = (endUs - startUs).coerceAtLeast(0L)
+
             while (true) {
-                val size = vExtractor.readSampleData(buf, 0)
+                val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
-                val pts = vExtractor.sampleTime
-                val track = vExtractor.sampleTrackIndex
-
-                val keep = if (!cutMiddle) {
-                    pts in startUs..endUs
-                } else {
-                    pts < startUs || pts > endUs
-                }
-
+                val pts = extractor.sampleTime
                 if (!cutMiddle && pts > endUs) break
 
+                val keep = if (!cutMiddle) pts >= startUs else (pts < startUs || pts > endUs)
                 if (keep) {
-                    val newPts = if (!cutMiddle) {
-                        (pts - startUs).coerceAtLeast(0L)
-                    } else {
-                        if (pts < startUs) pts else (pts - cutGapUs).coerceAtLeast(0L)
-                    }
-
-                    val dstTrack = if (track == srcVideoTrack) dstVideoTrack else if (track == srcAudioTrack) dstAudioTrack else -1
-                    if (dstTrack >= 0) {
+                    val dst = trackMap[extractor.sampleTrackIndex]
+                    if (dst != null) {
+                        val adjPts = if (!cutMiddle) {
+                            (pts - startUs).coerceAtLeast(0L)
+                        } else {
+                            if (pts < startUs) pts else (pts - gapUs).coerceAtLeast(0L)
+                        }
                         info.set(
                             0,
                             size,
-                            newPts,
-                            if ((vExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            adjPts,
+                            if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                MediaCodec.BUFFER_FLAG_KEY_FRAME
+                            } else {
+                                0
+                            }
                         )
-                        muxer.writeSampleData(dstTrack, buf, info)
-                        if (dstTrack == dstVideoTrack && newPts > maxVideoPtsUs) {
-                            maxVideoPtsUs = newPts
-                        }
+                        muxer.writeSampleData(dst, buffer, info)
                     }
                 }
-                vExtractor.advance()
+                extractor.advance()
             }
 
-            if (mExtractor != null && srcMusicTrack >= 0 && dstAudioTrack >= 0) {
-                while (true) {
-                    val size = mExtractor.readSampleData(buf, 0)
-                    if (size < 0) break
-                    val mPts = mExtractor.sampleTime
-                    if (mPts > maxVideoPtsUs) break
-                    info.set(0, size, mPts, 0)
-                    muxer.writeSampleData(dstAudioTrack, buf, info)
-                    mExtractor.advance()
-                }
-                mExtractor.release()
-            }
-
-            vExtractor.release()
+            extractor.release()
             muxer.stop()
             muxer.release()
             true
@@ -419,8 +474,8 @@ class VideoStudioActivity : AppCompatActivity() {
     private fun copyUriToCache(uri: Uri, name: String): File? {
         return try {
             val f = File(cacheDir, name)
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(f).use { output -> input.copyTo(output) }
+            contentResolver.openInputStream(uri)?.use { inp ->
+                FileOutputStream(f).use { out -> inp.copyTo(out) }
             }
             f
         } catch (_: Exception) {
@@ -428,7 +483,7 @@ class VideoStudioActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveVideoToGallery(src: File, displayName: String) {
+    private fun saveToMoviesRec(src: File, displayName: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
