@@ -20,6 +20,7 @@ import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
@@ -39,6 +40,7 @@ import androidx.core.app.NotificationCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,14 +65,16 @@ class ScreenRecordService : Service() {
     private var imageReader: ImageReader? = null
     private var imageVirtualDisplay: VirtualDisplay? = null
     private var outputPfd: ParcelFileDescriptor? = null
-    private var tempFile: File? = null
+    private var tempVideoFile: File? = null
+    private var tempPcmFile: File? = null
     private var finalFileName: String = ""
 
     private var audioMode = 0
-    private var audioRecord: AudioRecord? = null
+    private var internalRecord: AudioRecord? = null
+    private var micRecord: AudioRecord? = null
     private var audioThread: Thread? = null
     @Volatile
-    private var isCapturingInternalAudio = false
+    private var isCapturingAudio = false
 
     private var screenWidth = 720
     private var screenHeight = 1280
@@ -126,7 +130,9 @@ class ScreenRecordService : Service() {
                 }
             }, Handler(Looper.getMainLooper()))
 
-            setupMediaRecorder()
+            val useDualPcmEngine = (audioMode == 1 || audioMode == 2) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+            setupMediaRecorder(useMicInMediaRecorder = !useDualPcmEngine)
 
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "RecScreenDisplay",
@@ -142,29 +148,28 @@ class ScreenRecordService : Service() {
             mediaRecorder?.start()
             isRecording = true
 
-            if ((audioMode == 1 || audioMode == 2) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startInternalAudioCapture()
+            if (useDualPcmEngine) {
+                startPcmAudioEngine(includeMic = (audioMode == 2))
             }
 
             sendBroadcast(Intent("com.rec.app.STATE_CHANGED"))
-            val modeLabel = when (audioMode) {
-                1 -> "Device audio"
-                2 -> "Voiceover + Device audio"
+            val label = when (audioMode) {
+                1 -> "Device Audio"
+                2 -> "Voiceover + Device"
                 else -> "Voiceover (Mic)"
             }
-            Toast.makeText(this, "Recording ($modeLabel)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Recording: $label", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
-            e.printStackTrace()
-            Toast.makeText(this, "Recording error: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Start error: ${e.message}", Toast.LENGTH_LONG).show()
             stopRecording()
             stopSelf()
         }
     }
 
-    private fun setupMediaRecorder() {
+    private fun setupMediaRecorder(useMicInMediaRecorder: Boolean) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         finalFileName = "REC_$timestamp.mp4"
-        tempFile = File(cacheDir, finalFileName)
+        tempVideoFile = File(cacheDir, "raw_$finalFileName")
 
         mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
@@ -173,19 +178,19 @@ class ScreenRecordService : Service() {
             MediaRecorder()
         }
 
-        val useMicDirect = (audioMode == 0 || audioMode == 2)
-
         mediaRecorder?.apply {
-            if (useMicDirect) {
+            if (useMicInMediaRecorder) {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setOutputFile(tempFile?.absolutePath)
+            setOutputFile(tempVideoFile?.absolutePath)
             setVideoSize(screenWidth, screenHeight)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (useMicDirect) {
+            if (useMicInMediaRecorder) {
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioSamplingRate(44100)
+                setAudioEncodingBitRate(128000)
             }
             setVideoEncodingBitRate(5_000_000)
             setVideoFrameRate(30)
@@ -193,72 +198,116 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun startInternalAudioCapture() {
+    @Suppress("MissingPermission")
+    private fun startPcmAudioEngine(includeMic: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val projection = mediaProjection ?: return
         try {
-            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+            val sampleRate = 48000
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val encoding = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding).coerceAtLeast(4096)
+
+            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
 
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(44100)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(encoding)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channelConfig)
                 .build()
 
-            val minBuf = AudioRecord.getMinBufferSize(44100, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            @Suppress("MissingPermission")
-            val recorder = AudioRecord.Builder()
-                .setAudioFormat(format)
+            val devRec = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
                 .setBufferSizeInBytes(minBuf * 2)
-                .setAudioPlaybackCaptureConfig(config)
+                .setAudioPlaybackCaptureConfig(captureConfig)
                 .build()
 
-            audioRecord = recorder
-            isCapturingInternalAudio = true
-            val pcmFile = File(cacheDir, "internal_audio.pcm")
-            recorder.startRecording()
+            var mRec: AudioRecord? = null
+            if (includeMic) {
+                mRec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    channelConfig,
+                    encoding,
+                    minBuf * 2
+                )
+            }
+
+            internalRecord = devRec
+            micRecord = mRec
+            tempPcmFile = File(cacheDir, "mixed_audio.pcm")
+            isCapturingAudio = true
+
+            devRec.startRecording()
+            mRec?.startRecording()
 
             audioThread = Thread {
-                FileOutputStream(pcmFile).use { fos ->
-                    val buffer = ByteArray(minBuf)
-                    while (isCapturingInternalAudio) {
-                        val read = recorder.read(buffer, 0, buffer.size)
-                        if (read > 0) {
-                            fos.write(buffer, 0, read)
+                val devBuf = ByteArray(minBuf)
+                val micBuf = ByteArray(minBuf)
+                val outBuf = ByteArray(minBuf)
+
+                FileOutputStream(tempPcmFile).use { fos ->
+                    while (isCapturingAudio) {
+                        val rDev = devRec.read(devBuf, 0, minBuf)
+                        val rMic = if (mRec != null) mRec.read(micBuf, 0, minBuf) else 0
+                        val count = maxOf(rDev, rMic)
+                        if (count > 0) {
+                            if (mRec != null && rDev > 0 && rMic > 0) {
+                                val samples = minOf(rDev, rMic) / 2
+                                val bbDev = ByteBuffer.wrap(devBuf).order(ByteOrder.LITTLE_ENDIAN)
+                                val bbMic = ByteBuffer.wrap(micBuf).order(ByteOrder.LITTLE_ENDIAN)
+                                val bbOut = ByteBuffer.wrap(outBuf).order(ByteOrder.LITTLE_ENDIAN)
+                                for (i in 0 until samples) {
+                                    val mixed = (bbDev.getShort(i * 2).toInt() + bbMic.getShort(i * 2).toInt())
+                                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    bbOut.putShort(i * 2, mixed.toShort())
+                                }
+                                fos.write(outBuf, 0, samples * 2)
+                            } else if (rDev > 0) {
+                                fos.write(devBuf, 0, rDev)
+                            } else if (rMic > 0) {
+                                fos.write(micBuf, 0, rMic)
+                            }
                         }
                     }
                 }
             }.apply { start() }
-        } catch (_: Exception) {
-            isCapturingInternalAudio = false
+        } catch (e: Exception) {
+            isCapturingAudio = false
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, "Device audio restricted on this phone/app", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
-    private fun stopInternalAudioCapture() {
-        isCapturingInternalAudio = false
+    private fun stopPcmAudioEngine() {
+        isCapturingAudio = false
         try {
-            audioThread?.join(500)
-            audioRecord?.stop()
-            audioRecord?.release()
+            audioThread?.join(700)
+            internalRecord?.stop()
+            internalRecord?.release()
+            micRecord?.stop()
+            micRecord?.release()
         } catch (_: Exception) {
         }
         audioThread = null
-        audioRecord = null
+        internalRecord = null
+        micRecord = null
     }
 
-    private fun saveTempVideoToGallery() {
-        val src = tempFile ?: return
-        if (!src.exists() || src.length() == 0L) return
+    private fun finalizeAndSaveVideo() {
+        val rawVid = tempVideoFile ?: return
+        if (!rawVid.exists() || rawVid.length() == 0L) return
 
-        val pcmFile = File(cacheDir, "internal_audio.pcm")
-        val finalSource = if (pcmFile.exists() && pcmFile.length() > 0L) {
-            muxPcmIntoMp4(src, pcmFile) ?: src
+        val pcm = tempPcmFile
+        val readyFile = if (pcm != null && pcm.exists() && pcm.length() > 0L) {
+            muxPcmWithVideo(rawVid, pcm, 48000) ?: rawVid
         } else {
-            src
+            rawVid
         }
 
         try {
@@ -272,7 +321,7 @@ class ScreenRecordService : Service() {
                 outputPfd = uri?.let { contentResolver.openFileDescriptor(it, "w") }
                 outputPfd?.fileDescriptor?.let { fd ->
                     FileOutputStream(fd).use { out ->
-                        finalSource.inputStream().use { input -> input.copyTo(out) }
+                        readyFile.inputStream().use { it.copyTo(out) }
                     }
                 }
             } else {
@@ -281,118 +330,140 @@ class ScreenRecordService : Service() {
                     "Rec"
                 )
                 if (!dir.exists()) dir.mkdirs()
-                val outFile = File(dir, finalFileName)
-                finalSource.copyTo(outFile, overwrite = true)
+                readyFile.copyTo(File(dir, finalFileName), overwrite = true)
             }
         } catch (_: Exception) {
         } finally {
             try {
                 outputPfd?.close()
-                src.delete()
-                pcmFile.delete()
-                if (finalSource != src) finalSource.delete()
+                rawVid.delete()
+                pcm?.delete()
+                if (readyFile != rawVid) readyFile.delete()
             } catch (_: Exception) {
             }
             outputPfd = null
-            tempFile = null
+            tempVideoFile = null
+            tempPcmFile = null
         }
     }
 
-    private fun muxPcmIntoMp4(videoFile: File, pcmFile: File): File? {
+    private fun muxPcmWithVideo(videoFile: File, pcmFile: File, sampleRate: Int): File? {
         return try {
-            val outFile = File(cacheDir, "muxed_$finalFileName")
+            val outFile = File(cacheDir, "final_$finalFileName")
             val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-            val extractor = android.media.MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
-            var videoTrackIndex = -1
+            val extractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
+            var videoTrack = -1
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                    videoTrackIndex = muxer.addTrack(fmt)
+                    videoTrack = muxer.addTrack(fmt)
                     extractor.selectTrack(i)
                     break
                 }
             }
 
-            val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 44100, 1).apply {
+            val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 96000)
+                setInteger(MediaFormat.KEY_BIT_RATE, 128000)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
             val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 start()
             }
-            val muxerAudioTrack = muxer.addTrack(audioFormat)
-            muxer.start()
 
-            val buf = ByteBuffer.allocate(256 * 1024)
-            val info = MediaCodec.BufferInfo()
-            if (videoTrackIndex >= 0) {
-                while (true) {
-                    val sampleSize = extractor.readSampleData(buf, 0)
-                    if (sampleSize < 0) break
-                    info.set(0, sampleSize, extractor.sampleTime, if ((extractor.sampleFlags and android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                    muxer.writeSampleData(videoTrackIndex, buf, info)
-                    extractor.advance()
-                }
-            }
-            extractor.release()
-
+            // Warm up encoder to get CSD-0 format before muxer.start()
             val pcmBytes = pcmFile.readBytes()
             var offset = 0
             var ptsUs = 0L
-            val chunkSize = 4096
+            val info = MediaCodec.BufferInfo()
+            var audioTrack = -1
+            var muxerStarted = false
+
             while (offset < pcmBytes.size) {
                 val inIdx = encoder.dequeueInputBuffer(5000)
                 if (inIdx >= 0) {
                     val inBuf = encoder.getInputBuffer(inIdx) ?: continue
                     inBuf.clear()
-                    val len = minOf(chunkSize, pcmBytes.size - offset)
+                    val len = minOf(4096, pcmBytes.size - offset)
                     inBuf.put(pcmBytes, offset, len)
                     encoder.queueInputBuffer(inIdx, 0, len, ptsUs, 0)
-                    ptsUs += (len * 1_000_000L) / (44100 * 2)
+                    ptsUs += (len * 1_000_000L) / (sampleRate * 2)
                     offset += len
                 }
-                drainEncoder(encoder, muxer, muxerAudioTrack, info, false)
+
+                while (true) {
+                    val outIdx = encoder.dequeueOutputBuffer(info, 2000)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (!muxerStarted) {
+                            audioTrack = muxer.addTrack(encoder.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
+                            writeVideoSamples(extractor, muxer, videoTrack)
+                        }
+                    } else if (outIdx >= 0) {
+                        val outBuf = encoder.getOutputBuffer(outIdx) ?: continue
+                        if (muxerStarted && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            muxer.writeSampleData(audioTrack, outBuf, info)
+                        }
+                        encoder.releaseOutputBuffer(outIdx, false)
+                    } else {
+                        break
+                    }
+                }
             }
+
             val eosIdx = encoder.dequeueInputBuffer(5000)
             if (eosIdx >= 0) {
                 encoder.queueInputBuffer(eosIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
-            drainEncoder(encoder, muxer, muxerAudioTrack, info, true)
+            while (true) {
+                val outIdx = encoder.dequeueOutputBuffer(info, 2000)
+                if (outIdx >= 0) {
+                    val outBuf = encoder.getOutputBuffer(outIdx) ?: continue
+                    if (muxerStarted && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        muxer.writeSampleData(audioTrack, outBuf, info)
+                    }
+                    encoder.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                } else {
+                    break
+                }
+            }
 
+            extractor.release()
             encoder.stop()
             encoder.release()
-            muxer.stop()
+            if (muxerStarted) {
+                muxer.stop()
+            }
             muxer.release()
-            outFile
+            if (muxerStarted) outFile else null
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun drainEncoder(
-        encoder: MediaCodec,
-        muxer: MediaMuxer,
-        track: Int,
-        info: MediaCodec.BufferInfo,
-        endOfStream: Boolean
-    ) {
+    private fun writeVideoSamples(extractor: MediaExtractor, muxer: MediaMuxer, videoTrack: Int) {
+        if (videoTrack < 0) return
+        val buf = ByteBuffer.allocate(512 * 1024)
+        val info = MediaCodec.BufferInfo()
         while (true) {
-            val outIdx = encoder.dequeueOutputBuffer(info, 2000)
-            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!endOfStream) break
-            } else if (outIdx >= 0) {
-                val outBuf = encoder.getOutputBuffer(outIdx) ?: continue
-                if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    outBuf.position(info.offset)
-                    outBuf.limit(info.offset + info.size)
-                    muxer.writeSampleData(track, outBuf, info)
-                }
-                encoder.releaseOutputBuffer(outIdx, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-            }
+            val size = extractor.readSampleData(buf, 0)
+            if (size < 0) break
+            info.set(
+                0,
+                size,
+                extractor.sampleTime,
+                if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            )
+            muxer.writeSampleData(videoTrack, buf, info)
+            extractor.advance()
         }
     }
 
@@ -467,7 +538,7 @@ class ScreenRecordService : Service() {
     private fun stopRecording() {
         if (!isRecording) return
         isRecording = false
-        stopInternalAudioCapture()
+        stopPcmAudioEngine()
         try {
             mediaRecorder?.stop()
         } catch (_: Exception) {
@@ -483,9 +554,13 @@ class ScreenRecordService : Service() {
         virtualDisplay = null
         mediaProjection = null
 
-        saveTempVideoToGallery()
-        sendBroadcast(Intent("com.rec.app.STATE_CHANGED"))
-        Toast.makeText(this, "Video saved to Movies/Rec", Toast.LENGTH_SHORT).show()
+        Thread {
+            finalizeAndSaveVideo()
+            Handler(Looper.getMainLooper()).post {
+                sendBroadcast(Intent("com.rec.app.STATE_CHANGED"))
+                Toast.makeText(this, "Video saved to Movies/Rec", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
     }
 
     private fun createNotificationChannel() {
