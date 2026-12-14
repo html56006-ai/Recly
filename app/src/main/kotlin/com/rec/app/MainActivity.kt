@@ -2,7 +2,6 @@ package com.rec.app
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.ContentValues
@@ -10,10 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Matrix
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -26,7 +22,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
@@ -96,10 +91,19 @@ class MainActivity : AppCompatActivity() {
         pendingToolName = null
         if (result.resultCode == Activity.RESULT_OK && uri != null && tool != null) {
             when (tool) {
-                "Trim Video" -> showTrimDialog(uri)
+                "Trim Video", "Video Editor" -> {
+                    val i = Intent(this, VideoStudioActivity::class.java).apply {
+                        putExtra("video_uri", uri.toString())
+                    }
+                    startActivity(i)
+                }
                 "Compress Video" -> compressVideo(uri)
-                "Video Editor" -> muteVideo(uri)
-                "Photo Editor" -> showPhotoEditorDialog(uri)
+                "Photo Editor" -> {
+                    val i = Intent(this, PhotoEditorActivity::class.java).apply {
+                        putExtra("photo_uri", uri.toString())
+                    }
+                    startActivity(i)
+                }
             }
         }
     }
@@ -152,7 +156,7 @@ class MainActivity : AppCompatActivity() {
         return when (rgAudioMode.checkedRadioButtonId) {
             R.id.rbDeviceOnly -> 1
             R.id.rbBothAudio -> 2
-            else -> 0 // Voiceover (Mic)
+            else -> 0
         }
     }
 
@@ -248,7 +252,7 @@ class MainActivity : AppCompatActivity() {
             pageContainer.addView(
                 makeInfoCard(
                     title = "No Videos Yet",
-                    description = "Choose Voiceover, Device, or Both above and tap Start Recording.",
+                    description = "Choose Voiceover, Device, or Both below and tap Start Recording.",
                     accentColor = ContextCompat.getColor(this, R.color.rec_blue)
                 )
             )
@@ -272,7 +276,7 @@ class MainActivity : AppCompatActivity() {
             pageContainer.addView(
                 makeInfoCard(
                     title = "No Photos Yet",
-                    description = "Take screenshots while recording or save edited photos from Tools.",
+                    description = "Capture screenshots while recording or edit photos in Tools.",
                     accentColor = ContextCompat.getColor(this, R.color.rec_pink)
                 )
             )
@@ -292,10 +296,10 @@ class MainActivity : AppCompatActivity() {
     private fun showToolsPage() {
         pageContainer.removeAllViews()
         val tools = listOf(
-            "Trim Video" to "Cut start/end seconds and save a new clip",
-            "Compress Video" to "Reduce video file size into Movies/Rec",
-            "Video Editor" to "Mute audio track and export a clean clip",
-            "Photo Editor" to "Rotate or crop screenshot and save to Pictures/Rec"
+            "Trim Video" to "Touch slider to cut front, back, or middle of any video",
+            "Compress Video" to "Optimize and save a lighter MP4 copy into Movies/Rec",
+            "Video Editor" to "Cut segments, mute sound, or add background music",
+            "Photo Editor" to "Touch crop, rotate, brightness & 12 color effects (Light Brown, etc.)"
         )
 
         tools.forEachIndexed { index, (toolName, toolDesc) ->
@@ -320,66 +324,15 @@ class MainActivity : AppCompatActivity() {
         mediaPickerLauncher.launch(Intent.createChooser(intent, "Select file for $toolName"))
     }
 
-    private fun showTrimDialog(uri: Uri) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 12)
-        }
-        val startInput = EditText(this).apply {
-            hint = "Start second (e.g. 0)"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText("0")
-        }
-        val endInput = EditText(this).apply {
-            hint = "End second (e.g. 15)"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText("15")
-        }
-        box.addView(startInput)
-        box.addView(endInput)
-
-        AlertDialog.Builder(this)
-            .setTitle("Trim Video (Seconds)")
-            .setView(box)
-            .setPositiveButton("Trim & Save") { _, _ ->
-                val startSec = startInput.text.toString().toLongOrNull() ?: 0L
-                val endSec = endInput.text.toString().toLongOrNull() ?: 15L
-                trimVideo(uri, startSec * 1_000_000L, endSec * 1_000_000L)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun trimVideo(uri: Uri, startUs: Long, endUs: Long) {
-        Thread {
-            val tempIn = copyUriToCache(uri, "in_trim.mp4") ?: return@Thread
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val outName = "REC_TRIM_$stamp.mp4"
-            val tempOut = File(cacheDir, outName)
-
-            val ok = muxSegment(tempIn, tempOut, startUs, endUs, includeAudio = true)
-            if (ok) {
-                saveVideoFileToGallery(tempOut, outName)
-                runOnUiThread {
-                    Toast.makeText(this, "Saved $outName", Toast.LENGTH_SHORT).show()
-                    refreshCurrentTab()
-                }
-            } else {
-                runOnUiThread { Toast.makeText(this, "Could not trim video", Toast.LENGTH_SHORT).show() }
-            }
-            tempIn.delete()
-            tempOut.delete()
-        }.start()
-    }
-
     private fun compressVideo(uri: Uri) {
+        Toast.makeText(this, "Optimizing video...", Toast.LENGTH_SHORT).show()
         Thread {
             val tempIn = copyUriToCache(uri, "in_comp.mp4") ?: return@Thread
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val outName = "REC_COMP_$stamp.mp4"
             val tempOut = File(cacheDir, outName)
 
-            val ok = muxSegment(tempIn, tempOut, 0L, Long.MAX_VALUE, includeAudio = true)
+            val ok = remuxClean(tempIn, tempOut)
             if (ok) {
                 saveVideoFileToGallery(tempOut, outName)
                 runOnUiThread {
@@ -394,35 +347,7 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun muteVideo(uri: Uri) {
-        Thread {
-            val tempIn = copyUriToCache(uri, "in_mute.mp4") ?: return@Thread
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val outName = "REC_MUTE_$stamp.mp4"
-            val tempOut = File(cacheDir, outName)
-
-            val ok = muxSegment(tempIn, tempOut, 0L, Long.MAX_VALUE, includeAudio = false)
-            if (ok) {
-                saveVideoFileToGallery(tempOut, outName)
-                runOnUiThread {
-                    Toast.makeText(this, "Saved muted $outName", Toast.LENGTH_SHORT).show()
-                    refreshCurrentTab()
-                }
-            } else {
-                runOnUiThread { Toast.makeText(this, "Could not mute video", Toast.LENGTH_SHORT).show() }
-            }
-            tempIn.delete()
-            tempOut.delete()
-        }.start()
-    }
-
-    private fun muxSegment(
-        inFile: File,
-        outFile: File,
-        startUs: Long,
-        endUs: Long,
-        includeAudio: Boolean
-    ): Boolean {
+    private fun remuxClean(inFile: File, outFile: File): Boolean {
         return try {
             val extractor = MediaExtractor().apply { setDataSource(inFile.absolutePath) }
             val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -431,98 +356,36 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                if (mime.startsWith("video/") || (includeAudio && mime.startsWith("audio/"))) {
-                    val dstTrack = muxer.addTrack(format)
-                    trackMap[i] = dstTrack
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    trackMap[i] = muxer.addTrack(format)
                     extractor.selectTrack(i)
                 }
             }
             muxer.start()
-
-            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             val buffer = ByteBuffer.allocate(512 * 1024)
             val info = MediaCodec.BufferInfo()
 
             while (true) {
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                val sampleTime = extractor.sampleTime
-                if (sampleTime > endUs) break
-                if (sampleTime >= startUs) {
-                    val trackIdx = extractor.sampleTrackIndex
-                    val dstTrack = trackMap[trackIdx]
-                    if (dstTrack != null) {
-                        info.offset = 0
-                        info.size = sampleSize
-                        info.presentationTimeUs = sampleTime - startUs
-                        info.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                            MediaCodec.BUFFER_FLAG_KEY_FRAME
-                        } else {
-                            0
-                        }
-                        muxer.writeSampleData(dstTrack, buffer, info)
-                    }
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                val dst = trackMap[extractor.sampleTrackIndex]
+                if (dst != null) {
+                    info.set(
+                        0,
+                        size,
+                        extractor.sampleTime,
+                        if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    )
+                    muxer.writeSampleData(dst, buffer, info)
                 }
                 extractor.advance()
             }
-
             extractor.release()
             muxer.stop()
             muxer.release()
             true
         } catch (_: Exception) {
             false
-        }
-    }
-
-    private fun showPhotoEditorDialog(uri: Uri) {
-        val options = arrayOf("Rotate 90° & Save", "Center Crop (80%) & Save")
-        AlertDialog.Builder(this)
-            .setTitle("Photo Editor")
-            .setItems(options) { _, which ->
-                Thread {
-                    try {
-                        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-                        if (bmp != null) {
-                            val edited = if (which == 0) {
-                                val m = Matrix().apply { postRotate(90f) }
-                                Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                            } else {
-                                val w = (bmp.width * 0.8f).toInt().coerceAtLeast(1)
-                                val h = (bmp.height * 0.8f).toInt().coerceAtLeast(1)
-                                val x = ((bmp.width - w) / 2).coerceAtLeast(0)
-                                val y = ((bmp.height - h) / 2).coerceAtLeast(0)
-                                Bitmap.createBitmap(bmp, x, y, w, h)
-                            }
-                            saveEditedPhoto(edited)
-                            runOnUiThread {
-                                Toast.makeText(this, "Edited photo saved to Pictures/Rec", Toast.LENGTH_SHORT).show()
-                                refreshCurrentTab()
-                            }
-                        }
-                    } catch (_: Exception) {
-                        runOnUiThread { Toast.makeText(this, "Could not edit photo", Toast.LENGTH_SHORT).show() }
-                    }
-                }.start()
-            }
-            .show()
-    }
-
-    private fun saveEditedPhoto(bitmap: Bitmap) {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "SHOT_EDIT_$stamp.png"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Rec")
-            }
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri != null) {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
         }
     }
 
