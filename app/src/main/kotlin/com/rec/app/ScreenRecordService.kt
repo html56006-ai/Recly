@@ -130,9 +130,12 @@ class ScreenRecordService : Service() {
                 }
             }, Handler(Looper.getMainLooper()))
 
-            val useDualPcmEngine = (audioMode == 1 || audioMode == 2) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            // Voiceover (0): direct MIC in MediaRecorder so voice always records cleanly.
+            // Device (1) & Both (2): PCM capture engine on Android 10+.
+            val isVoiceoverDirect = (audioMode == 0)
+            val usePcmEngine = (audioMode == 1 || audioMode == 2) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
-            setupMediaRecorder(useMicInMediaRecorder = !useDualPcmEngine)
+            setupMediaRecorder(useMicDirect = isVoiceoverDirect)
 
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "RecScreenDisplay",
@@ -148,8 +151,11 @@ class ScreenRecordService : Service() {
             mediaRecorder?.start()
             isRecording = true
 
-            if (useDualPcmEngine) {
-                startPcmAudioEngine(includeMic = (audioMode == 2))
+            if (usePcmEngine) {
+                startPcmAudioEngine(
+                    captureDevice = (audioMode == 1 || audioMode == 2),
+                    captureMic = (audioMode == 2)
+                )
             }
 
             sendBroadcast(Intent("com.rec.app.STATE_CHANGED"))
@@ -166,7 +172,7 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun setupMediaRecorder(useMicInMediaRecorder: Boolean) {
+    private fun setupMediaRecorder(useMicDirect: Boolean) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         finalFileName = "REC_$timestamp.mp4"
         tempVideoFile = File(cacheDir, "raw_$finalFileName")
@@ -179,7 +185,7 @@ class ScreenRecordService : Service() {
         }
 
         mediaRecorder?.apply {
-            if (useMicInMediaRecorder) {
+            if (useMicDirect) {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
@@ -187,7 +193,7 @@ class ScreenRecordService : Service() {
             setOutputFile(tempVideoFile?.absolutePath)
             setVideoSize(screenWidth, screenHeight)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (useMicInMediaRecorder) {
+            if (useMicDirect) {
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 setAudioSamplingRate(44100)
                 setAudioEncodingBitRate(128000)
@@ -199,7 +205,7 @@ class ScreenRecordService : Service() {
     }
 
     @Suppress("MissingPermission")
-    private fun startPcmAudioEngine(includeMic: Boolean) {
+    private fun startPcmAudioEngine(captureDevice: Boolean, captureMic: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val projection = mediaProjection ?: return
         try {
@@ -208,26 +214,29 @@ class ScreenRecordService : Service() {
             val encoding = AudioFormat.ENCODING_PCM_16BIT
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding).coerceAtLeast(4096)
 
-            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
+            var devRec: AudioRecord? = null
+            if (captureDevice) {
+                val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
 
-            val audioFormat = AudioFormat.Builder()
-                .setEncoding(encoding)
-                .setSampleRate(sampleRate)
-                .setChannelMask(channelConfig)
-                .build()
+                val audioFormat = AudioFormat.Builder()
+                    .setEncoding(encoding)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelConfig)
+                    .build()
 
-            val devRec = AudioRecord.Builder()
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(minBuf * 2)
-                .setAudioPlaybackCaptureConfig(captureConfig)
-                .build()
+                devRec = AudioRecord.Builder()
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .build()
+            }
 
             var mRec: AudioRecord? = null
-            if (includeMic) {
+            if (captureMic) {
                 mRec = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     sampleRate,
@@ -242,7 +251,7 @@ class ScreenRecordService : Service() {
             tempPcmFile = File(cacheDir, "mixed_audio.pcm")
             isCapturingAudio = true
 
-            devRec.startRecording()
+            devRec?.startRecording()
             mRec?.startRecording()
 
             audioThread = Thread {
@@ -252,11 +261,11 @@ class ScreenRecordService : Service() {
 
                 FileOutputStream(tempPcmFile).use { fos ->
                     while (isCapturingAudio) {
-                        val rDev = devRec.read(devBuf, 0, minBuf)
+                        val rDev = if (devRec != null) devRec.read(devBuf, 0, minBuf) else 0
                         val rMic = if (mRec != null) mRec.read(micBuf, 0, minBuf) else 0
                         val count = maxOf(rDev, rMic)
                         if (count > 0) {
-                            if (mRec != null && rDev > 0 && rMic > 0) {
+                            if (devRec != null && mRec != null && rDev > 0 && rMic > 0) {
                                 val samples = minOf(rDev, rMic) / 2
                                 val bbDev = ByteBuffer.wrap(devBuf).order(ByteOrder.LITTLE_ENDIAN)
                                 val bbMic = ByteBuffer.wrap(micBuf).order(ByteOrder.LITTLE_ENDIAN)
@@ -276,10 +285,10 @@ class ScreenRecordService : Service() {
                     }
                 }
             }.apply { start() }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             isCapturingAudio = false
             Handler(Looper.getMainLooper()).post {
-                Toast.makeText(this, "Device audio restricted on this phone/app", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Device audio unavailable on this screen/app", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -373,7 +382,6 @@ class ScreenRecordService : Service() {
                 start()
             }
 
-            // Warm up encoder to get CSD-0 format before muxer.start()
             val pcmBytes = pcmFile.readBytes()
             var offset = 0
             var ptsUs = 0L
