@@ -26,6 +26,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".VideoStudioActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".PhotoEditorActivity"
+            android:exported="false" />
+
         <service
             android:name=".ScreenRecordService"
             android:enabled="true"
