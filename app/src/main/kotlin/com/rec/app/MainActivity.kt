@@ -91,8 +91,14 @@ class MainActivity : AppCompatActivity() {
         pendingToolName = null
         if (result.resultCode == Activity.RESULT_OK && uri != null && tool != null) {
             when (tool) {
-                "Trim Video", "Video Editor" -> {
+                "Trim Video" -> {
                     val i = Intent(this, VideoStudioActivity::class.java).apply {
+                        putExtra("video_uri", uri.toString())
+                    }
+                    startActivity(i)
+                }
+                "Video Editor" -> {
+                    val i = Intent(this, VideoEditorActivity::class.java).apply {
                         putExtra("video_uri", uri.toString())
                     }
                     startActivity(i)
@@ -298,7 +304,7 @@ class MainActivity : AppCompatActivity() {
         val tools = listOf(
             "Trim Video" to "Touch slider to cut front, back, or middle of any video",
             "Compress Video" to "Optimize and save a lighter MP4 copy into Movies/Rec",
-            "Video Editor" to "Cut segments, mute sound, or add background music",
+            "Video Editor" to "Quick cut presets, mute sound, add music & 8 video effects",
             "Photo Editor" to "Touch crop, rotate, brightness & 12 color effects (Light Brown, etc.)"
         )
 
